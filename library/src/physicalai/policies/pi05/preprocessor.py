@@ -24,7 +24,7 @@ import torch.nn.functional as F  # noqa: N812
 
 from physicalai.data import Feature, FeatureType, NormalizationParameters
 from physicalai.data.constants import IMAGE_MASKS, TOKENIZED_PROMPT, TOKENIZED_PROMPT_MASK
-from physicalai.data.observation import ACTION, IMAGES, STATE, TASK, Observation
+from physicalai.data.observation import ACTION, IMAGES, PREV_CHUNK_LEFT_OVER, STATE, TASK, Observation
 from physicalai.policies.utils.normalization import (
     FeatureNormalizeTransform,
     NormalizationType,
@@ -216,9 +216,16 @@ class Pi05Preprocessor(torch.nn.Module):
             Dictionary with tokenized_prompt, tokenized_prompt_mask, image tensor lists,
             image_masks, and optionally padded/normalized ACTION.
         """
-        if self._relative_action_mask is not None and batch.get(ACTION) is not None:
-            relative = _shift_action_chunk(batch[ACTION], batch[STATE], self._relative_action_mask, to_absolute=False)
-            batch = {**batch, ACTION: relative}
+        if self._relative_action_mask is not None:
+            for key in (ACTION, PREV_CHUNK_LEFT_OVER):
+                if batch.get(key) is not None:
+                    relative = _shift_action_chunk(
+                        batch[key],
+                        batch[STATE],
+                        self._relative_action_mask,
+                        to_absolute=False,
+                    )
+                    batch = {**batch, key: relative}
 
         # Normalize state/action after converting the targets.
         batch = self._state_action_normalizer(batch)

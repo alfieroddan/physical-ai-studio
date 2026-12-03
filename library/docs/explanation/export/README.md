@@ -305,6 +305,9 @@ Notes:
   Check `policy.supports_rtc` first.
 - The flag is forwarded to the underlying model, so it can be set before the model is
   built (for example before Lightning `setup`) and is applied once the model exists.
+- For a relative-action π0.5 checkpoint, load with `n_action_steps` equal to the checkpoint's `chunk_size`
+  (50 in the OpenArm recipe), set `policy.rtc_enabled = True`, and call `policy.export(output_dir, backend="openvino")`.
+  No retraining is required. Run the new export with `RTCExecution` and a Runtime that supports `relative_rtc_prefix`.
 
 ## Related Documentation
 

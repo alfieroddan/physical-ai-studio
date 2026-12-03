@@ -281,7 +281,6 @@ class Pi05(PeftPolicyMixin, SnapFlowPolicyMixin, RTCPolicyMixin, ExportablePolic
                 scheduler_decay_steps=scheduler_decay_steps,
                 scheduler_decay_lr=scheduler_decay_lr,
             )
-        self.supports_rtc = not self.config.use_relative_actions
         # captures raw init args
         self.save_hyperparameters(ignore=["config", "pretrained_name_or_path", "compile_model"])
         # overwrites with resolved self.config values
@@ -745,9 +744,6 @@ class Pi05(PeftPolicyMixin, SnapFlowPolicyMixin, RTCPolicyMixin, ExportablePolic
         inputs = batch.to(self.device).to_dict()
         raw_state = inputs[STATE] if mask is not None else None
         if mask is not None:
-            if self.rtc_enabled or inputs[PREV_CHUNK_LEFT_OVER] is not None:
-                msg = "RTC does not support relative π0.5 actions"
-                raise ValueError(msg)
             inputs[ACTION] = None
         processed_batch = self._preprocessor(inputs)
         self._validate_rtc_inputs(processed_batch)
@@ -1029,6 +1025,9 @@ class Pi05(PeftPolicyMixin, SnapFlowPolicyMixin, RTCPolicyMixin, ExportablePolic
         relative_mask = self._relative_action_mask(self._dataset_stats, required=True)
         normalize_stats: dict[str, Any] = {STATE: self._dataset_stats[f"observation.{STATE}"]}
         if self.rtc_enabled:
+            if relative_mask is not None and self.config.n_action_steps != self.config.chunk_size:
+                msg = "RTC export requires n_action_steps to match chunk_size"
+                raise ValueError(msg)
             normalize_stats[PREV_CHUNK_LEFT_OVER] = self._dataset_stats[ACTION]
 
         noise_specs = (
@@ -1049,6 +1048,14 @@ class Pi05(PeftPolicyMixin, SnapFlowPolicyMixin, RTCPolicyMixin, ExportablePolic
             ),
             *noise_specs,
         ]
+        if self.rtc_enabled and relative_mask is not None:
+            base_preproc_specs.insert(0, ComponentSpec(type="relative_rtc_prefix", relative_mask=list(relative_mask)))
+        # Direct OpenVINO conversion can give RTC controls numeric aliases.
+        rtc_input_names = (
+            [PREV_CHUNK_LEFT_OVER, RTC_INFERENCE_DELAY, RTC_MAX_GUIDANCE_WEIGHT, RTC_EXECUTION_HORIZON]
+            if self.rtc_enabled and relative_mask is not None
+            else []
+        )
         postproc_specs = [
             ComponentSpec(
                 type="denormalize",
@@ -1086,6 +1093,7 @@ class Pi05(PeftPolicyMixin, SnapFlowPolicyMixin, RTCPolicyMixin, ExportablePolic
             postprocessors_specs=postproc_specs,
         )
         extra_args["openvino"] = OpenVINOExportParameters(
+            inputs=rtc_input_names,
             outputs=output_names,
             compress_to_fp16=True,
             via_onnx=False,

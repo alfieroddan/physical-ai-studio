@@ -67,8 +67,11 @@ Set `use_relative_actions: true` in the π0.5 model configuration to train from 
 in the action chunk, not the preceding action. `relative_exclude_joints` defaults to `[gripper]`; matching channels stay
 absolute. Studio computes relative action normalization statistics from the training episodes without rewriting the dataset.
 
-Torch and OpenVINO exports restore absolute joint targets after denormalization, before they reach the robot. Use a Runtime
-version that supports the `absolute_actions` postprocessor for OpenVINO. Relative π0.5 does not support RTC.
+Torch and OpenVINO exports restore absolute joint targets after denormalization, before they reach the robot. For OpenVINO,
+use OpenVINO 2026.5 or newer and a Runtime version that supports the `absolute_actions` postprocessor. For
+[Real-Time Chunking](../export/README.md#export-with-real-time-chunking-rtc), export the full action chunk and use
+`RTCExecution` with a Runtime version that also supports the `relative_rtc_prefix` preprocessor. RTC leaves the queue in
+absolute coordinates and converts its remaining targets relative to the newest observed state before normalizing them.
 
 ## PolicyLike Protocol
 

@@ -1298,6 +1298,10 @@ class Pi05Model(PeftModelMixin, SnapFlowModelMixin, RTCModelMixin, Model):
 
         dt = -1.0 / num_steps
 
+        rtc_correct = self._rtc_correct
+        if rtc_prev_action_chunk is not None and self._dataset_stats[ACTION].get("relative_action_mask"):
+            rtc_correct = self._relative_rtc_correct
+
         x_t = noise.clone()  # denoising updates x_t in place; keep the caller's noise
         for step in range(num_steps):
             time = 1.0 + step * dt
@@ -1317,7 +1321,7 @@ class Pi05Model(PeftModelMixin, SnapFlowModelMixin, RTCModelMixin, Model):
                     inference_delay=torch.as_tensor(rtc_latency, device=device),
                     execution_horizon=torch.as_tensor(rtc_execution_horizon, device=device),
                 )
-                v_t = self._rtc_correct(
+                v_t = rtc_correct(
                     x_t,
                     v_t,
                     prev_chunk_left_over=rtc_prev_action_chunk,
@@ -1329,6 +1333,29 @@ class Pi05Model(PeftModelMixin, SnapFlowModelMixin, RTCModelMixin, Model):
             x_t += dt * v_t
 
         return x_t
+
+    @staticmethod
+    def _relative_rtc_correct(
+        x_t: Tensor,
+        v_t: Tensor,
+        prev_chunk_left_over: Tensor,
+        prefix_weights: Tensor,
+        time: float,
+        max_guidance_weight: Tensor,
+    ) -> Tensor:
+        """Apply the RTC schedule without singularities in the relative export graph.
+
+        Returns:
+            The corrected velocity, using the same capped guidance schedule as RTC.
+        """
+        # OpenVINO direct conversion can drop the correction when tracing the
+        # upstream infinity guards. The time is fixed per denoising iteration.
+        weight = max_guidance_weight.to(dtype=torch.float32)
+        if 0.0 < time < 1.0:
+            tau = 1.0 - time
+            weight = torch.clamp(weight, max=(time**2 + tau**2) / (time * tau))
+        error = (prev_chunk_left_over - (x_t - time * v_t)) * prefix_weights
+        return v_t - weight * error
 
     def denoise_step(  # noqa: PLR0914
         self,
