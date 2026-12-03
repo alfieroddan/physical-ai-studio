@@ -28,6 +28,7 @@ from trainer.batch import (
     StatusReporter,
     run,
 )
+from trainer.batch.storage import STOP_AND_KEEP_KEY
 from trainer.schemas import TrainerJobStatus
 from training import TrainingJobSpec
 
@@ -139,6 +140,23 @@ def test_run_publishes_live_metric_snapshots(trainer_storage, job_root: Path, se
         assert run(LocalDirJobStorage(job_root, settings), settings) == EXIT_OK
 
 
+def test_stop_and_keep_marker_still_publishes_artifacts(trainer_storage, job_root: Path, settings) -> None:
+    def train(spec, *, output_dir, should_keep_checkpoints, should_stop, **_kwargs) -> None:
+        assert should_keep_checkpoints()
+        assert not should_stop()
+        _completed_run(spec, output_dir=output_dir)
+
+    (job_root / STOP_AND_KEEP_KEY).touch()
+    with (
+        patch("training.run_training_job", side_effect=train),
+        patch(f"{BATCH}.threading.Thread", side_effect=lambda *, target, daemon: MagicMock(start=target)),
+    ):
+        assert run(LocalDirJobStorage(job_root, settings), settings) == EXIT_OK
+
+    assert _status(job_root, settings).status is TrainerJobStatus.COMPLETED
+    assert (job_root / settings.artifact_key).is_file()
+
+
 def test_run_reports_canceled_when_stop_is_requested(trainer_storage, job_root: Path, settings) -> None:
     stop = threading.Event()
     stop.set()
@@ -182,6 +200,25 @@ def test_status_reporter_throttles_progress_but_always_flushes_terminal_states()
     written = [call.args[0] for call in storage.put_status.call_args_list]
     assert [s.progress for s in written] == [10, 30, 100]
     assert written[-1].status is TrainerJobStatus.COMPLETED
+
+
+def test_status_reporter_logs_cadence_and_validation_events_while_keeping_s3_writes_throttled(monkeypatch) -> None:
+    storage = MagicMock()
+    clock = MagicMock(side_effect=[0.0, 1.0, 2.0])
+    info = MagicMock()
+    monkeypatch.setattr("trainer.batch.status.logger.info", info)
+    reporter = StatusReporter(storage, interval_s=5.0, clock=clock)
+
+    reporter.report(10, None, {"global_step": 1, "max_steps": 10, "train/loss_step": 0.5})
+    reporter.report(15, None, {"val_event": "start", "global_step": 1, "max_steps": 10})
+    reporter.report(20, None, {"val_event": "end", "global_step": 1, "val/loss": 0.25, "val_elapsed_s": 1.2})
+
+    assert [call.args[0] for call in info.call_args_list] == [
+        "Training progress: step=1/10 (10%), train/loss_step=0.5",
+        "Validation started at step=1/10",
+        "Validation finished at step=1, val/loss=0.25, elapsed=1.2s",
+    ]
+    assert len(storage.put_status.call_args_list) == 1
 
 
 def test_status_reporter_swallows_storage_errors() -> None:

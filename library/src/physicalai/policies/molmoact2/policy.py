@@ -8,10 +8,10 @@
 from __future__ import annotations
 
 import logging
-from collections.abc import Callable, Mapping
+from collections.abc import Mapping
 from dataclasses import replace
 from pathlib import Path
-from typing import IO, TYPE_CHECKING, Any, Literal, override
+from typing import TYPE_CHECKING, Any, Literal, override
 
 import torch
 from torch import Tensor
@@ -109,7 +109,12 @@ def _normalization_to_checkpoint(
 
 
 class MolmoAct2(PeftPolicyMixin, MolmoAct2ExportMixin, MolmoAct2FromHFMixin, Policy):
-    """MolmoAct2 policy wrapper for loading pretrained checkpoints and configs."""
+    """MolmoAct2 policy wrapper for loading pretrained checkpoints and configs.
+
+    Tokenizer assets referenced by a Lightning checkpoint must remain available locally.
+    """
+
+    skip_pretrained_on_checkpoint_load = True
 
     def __init__(  # noqa: PLR0913, PLR0915
         self,
@@ -370,34 +375,6 @@ class MolmoAct2(PeftPolicyMixin, MolmoAct2ExportMixin, MolmoAct2FromHFMixin, Pol
         )
         policy._initialize_from_config(config)
         return policy
-
-    @classmethod
-    def load_from_checkpoint(
-        cls,
-        checkpoint_path: str | Path | IO[bytes],
-        map_location: torch.device | str | int | Callable | dict | None = None,
-        hparams_file: str | Path | None = None,
-        strict: bool | None = None,  # noqa: FBT001
-        weights_only: bool | None = None,  # noqa: FBT001
-        **kwargs: Any,  # noqa: ANN401
-    ) -> MolmoAct2:
-        """Load a trained policy without resolving pretrained model weights.
-
-        The checkpoint config rebuilds the model before Lightning restores its state dict.
-        Tokenizer assets referenced by the config must remain available locally.
-
-        Returns:
-            The restored policy in the checkpoint's saved training mode.
-        """
-        kwargs["pretrained_name_or_path"] = None
-        return super().load_from_checkpoint(
-            checkpoint_path,
-            map_location=map_location,
-            hparams_file=hparams_file,
-            strict=strict,
-            weights_only=weights_only,
-            **kwargs,
-        )
 
     def _policy_config_for_checkpoint(self) -> MolmoAct2Config:
         return replace(
@@ -854,16 +831,19 @@ class MolmoAct2(PeftPolicyMixin, MolmoAct2ExportMixin, MolmoAct2FromHFMixin, Pol
         """Compute denoised action MSE and flow-matching validation loss.
 
         Returns:
-            The primary action MSE and detached validation metrics.
+            The primary action MSE and detached validation metrics, with the
+            denormalized prediction under ``"action_pred"``.
 
         Raises:
             RuntimeError: If the model or preprocessor is not initialized.
         """
         model = self._require_model()
-        if self._preprocessor is None:
-            msg = "Policy preprocessor is not initialized"
+        if self._preprocessor is None or self._postprocessor is None:
+            msg = "Policy processors are not initialized"
             raise RuntimeError(msg)
-        return model.compute_val_loss(self._preprocessor(batch.to_dict()))
+        loss, loss_dict = model.compute_val_loss(self._preprocessor(batch.to_dict()))
+        loss_dict["action_pred"] = self._postprocessor({ACTION: loss_dict["action_pred"]})[ACTION]
+        return loss, loss_dict
 
     @override
     def validation_step(self, batch: Gym | Observation, batch_idx: int) -> dict[str, float] | Tensor:
@@ -884,6 +864,7 @@ class MolmoAct2(PeftPolicyMixin, MolmoAct2ExportMixin, MolmoAct2FromHFMixin, Pol
                 on_epoch=True,
                 sync_dist=True,
             )
+        self.log_action_error(batch, metrics.get("action_pred"))
         return loss
 
     def get_optim_params(self) -> list[dict[str, Any]]:

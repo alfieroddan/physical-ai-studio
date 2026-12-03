@@ -1,7 +1,8 @@
-import { Suspense } from 'react';
+import { Suspense, useRef, useState } from 'react';
 
 import {
     Badge,
+    Button,
     Content,
     ContextualHelp,
     Flex,
@@ -12,24 +13,35 @@ import {
     Link,
     Loading,
     minmax,
+    ProgressCircle,
     Text,
-    ToastQueue,
+    toast,
     View,
 } from '@geti-ui/ui';
 import { ChevronLeft } from '@geti-ui/ui/icons';
+import { useQueryClient } from '@tanstack/react-query';
+import { useNavigate } from 'react-router';
 
 import { $api } from '../../../api/client';
+import { SchemaDatasetOutput } from '../../../api/openapi-spec';
 import { AppFooter } from '../../../components/app-footer/app-footer';
 import { useDatasetId } from '../../../features/datasets/use-dataset';
-import { RuntimeSessionProvider, useRuntimeSession } from '../../../features/robots/runtime-session-provider';
+import { InlineAlert } from '../../../features/robots/setup-wizard/shared/inline-alert';
+import {
+    environmentDraft,
+    RuntimeSessionProvider,
+    useRuntimeSession,
+} from '../../../features/runtime-session/runtime-session-provider';
+import { SessionWorkspace } from '../../../features/runtime-session/workspace/session-workspace';
 import { paths } from '../../../paths';
-import { RecordingViewer } from './recording-viewer';
 
 import classes from './index.module.css';
 
 const TotalRecordedEpisodes = () => {
-    const { dataset_id } = useDatasetId();
+    const { dataset_id: opened } = useDatasetId();
     const { state } = useRuntimeSession();
+    // The loaded dataset, which the side bar can swap; the one the page was opened with until then.
+    const dataset_id = state?.dataset?.dataset_id ?? opened;
 
     const episodeQuery = $api.useSuspenseQuery('get', '/api/dataset/{dataset_id}/episodes', {
         params: {
@@ -38,7 +50,8 @@ const TotalRecordedEpisodes = () => {
             },
         },
     });
-    const totalEpisodes = Number(episodeQuery.data?.length) + state.episodes_recorded;
+    // Episodes saved in this session land in the dataset only when the recording is finished.
+    const totalEpisodes = Number(episodeQuery.data?.length) + (state?.dataset?.episodes_recorded ?? 0);
 
     if (totalEpisodes === 0 || isNaN(totalEpisodes)) {
         return null;
@@ -67,8 +80,140 @@ const TotalRecordedEpisodes = () => {
     );
 };
 
+/** Why finishing did not end on the dataset page, and which dataset to leave for. */
+type NotSaved = {
+    message: string;
+    /** The backend confirmed the recording is not in the dataset; otherwise nobody can tell whether it is. */
+    known: boolean;
+    dataset_id: string;
+};
+
+/**
+ * Back to the dataset, after the recording is finished.
+ *
+ * Unloading the dataset copies what this session recorded into it, so waiting for that ack
+ * before leaving means the dataset page shows the new episodes. One finish at a time. When the
+ * ack fails, ``onNotSaved`` gets why, and the page replaces the session with what is left to do.
+ */
+const FinishRecordingLink = ({
+    subtitle,
+    onNotSaved,
+}: {
+    subtitle: string;
+    onNotSaved: (notSaved: NotSaved) => void;
+}) => {
+    const { project_id, dataset_id } = useDatasetId();
+    const { state, send } = useRuntimeSession();
+    const queryClient = useQueryClient();
+    const navigate = useNavigate();
+    const [isFinishing, setIsFinishing] = useState(false);
+    const inFlight = useRef(false);
+
+    const leave = (to: string) => navigate(paths.project.datasets.show({ project_id, dataset_id: to }));
+
+    const finish = async () => {
+        if (inFlight.current) {
+            return;
+        }
+        inFlight.current = true;
+        // The loaded dataset, which the side bar can swap; kept, as finishing unloads it.
+        const loaded = state?.dataset?.dataset_id ?? dataset_id;
+        setIsFinishing(true);
+        try {
+            const ack = state?.dataset ? await send({ command: 'unload_dataset' }) : null;
+            if (ack !== null && !ack.ok) {
+                // Only the backend's word that it was not saved is known loss; a closed connection or a timeout is not.
+                const known = ack.error?.error_code === 'recording_not_saved';
+                onNotSaved({ message: ack.error?.message ?? 'The connection was lost.', known, dataset_id: loaded });
+                return; // nothing more to finish
+            }
+            const warning = ack?.result?.warning;
+            if (typeof warning === 'string') {
+                toast.info(warning);
+            }
+            await queryClient.invalidateQueries({ queryKey: ['get', '/api/dataset/{dataset_id}/episodes'] });
+            leave(loaded);
+        } catch (error) {
+            inFlight.current = false;
+            throw error;
+        } finally {
+            setIsFinishing(false);
+        }
+    };
+
+    return (
+        <Link onPress={() => void finish()} isQuiet variant='overBackground'>
+            {/* Without an href, Link puts its press handlers on its child, and Flex drops them. */}
+            <div>
+                <Flex marginEnd='size-200' direction='row' gap='size-200' alignItems={'center'}>
+                    {isFinishing ? (
+                        <ProgressCircle size='S' isIndeterminate aria-label='Saving the recording' />
+                    ) : (
+                        <Icon>
+                            <ChevronLeft />
+                        </Icon>
+                    )}
+                    <Flex direction={'column'}>
+                        <Text UNSAFE_className={classes.headerText}>
+                            {isFinishing ? 'Saving recording…' : 'Adding Episode'}
+                        </Text>
+                        <Text UNSAFE_className={classes.subHeaderText}>{subtitle}</Text>
+                    </Flex>
+                </Flex>
+            </div>
+        </Link>
+    );
+};
+
+/**
+ * What is left once finishing went wrong: what happened, where the recording was left when that is
+ * known, and a way out. Shown instead of the session, which closes as when the page is left, so
+ * nothing drives the robot from here.
+ */
+const RecordingNotSaved = ({ notSaved }: { notSaved: NotSaved }) => {
+    const { project_id } = useDatasetId();
+    const navigate = useNavigate();
+    const sentence = /[.!?]$/.test(notSaved.message) ? notSaved.message : `${notSaved.message}.`;
+
+    return (
+        <View padding='size-400' maxWidth='size-6000'>
+            <Flex direction='column' gap='size-200'>
+                <Heading level={2}>
+                    {notSaved.known
+                        ? 'The recording was not saved into the dataset'
+                        : 'Studio could not tell whether the recording was saved'}
+                </Heading>
+                <InlineAlert variant={notSaved.known ? 'error' : 'warning'}>
+                    {sentence}
+                    {notSaved.known
+                        ? ' Studio does not copy it into the dataset for you.'
+                        : ' Check the dataset for the episodes you accepted.'}
+                </InlineAlert>
+                <Flex>
+                    <Button
+                        variant='secondary'
+                        onPress={() =>
+                            navigate(paths.project.datasets.show({ project_id, dataset_id: notSaved.dataset_id }))
+                        }
+                    >
+                        {notSaved.known ? 'Leave' : 'Check the dataset'}
+                    </Button>
+                </Flex>
+            </Flex>
+        </View>
+    );
+};
+
+const RecordingSession = ({ dataset }: { dataset: SchemaDatasetOutput }) => (
+    <SessionWorkspace
+        initialMode='record'
+        cancelHref={paths.project.datasets.show({ project_id: dataset.project_id, dataset_id: dataset.id! })}
+    />
+);
+
 const RecordingPage = () => {
     const { project_id, dataset_id } = useDatasetId();
+    const [notSaved, setNotSaved] = useState<NotSaved | null>(null);
 
     const { data: dataset } = $api.useSuspenseQuery('get', '/api/dataset/{dataset_id}', {
         params: {
@@ -90,8 +235,16 @@ const RecordingPage = () => {
             },
         }
     );
+    if (notSaved !== null) {
+        // Without the provider: the runtime session closes, as on main when Finish left the page.
+        return <RecordingNotSaved notSaved={notSaved} />;
+    }
     return (
-        <RuntimeSessionProvider environment={environment} dataset={dataset} onError={ToastQueue.negative}>
+        <RuntimeSessionProvider
+            project_id={project_id}
+            environment={environmentDraft(environment)}
+            dataset_id={dataset_id}
+        >
             <Grid
                 areas={['header', 'content', 'footer']}
                 UNSAFE_style={{
@@ -111,30 +264,23 @@ const RecordingPage = () => {
                         gap='size-200'
                         justifyContent={'space-between'}
                     >
-                        <Link
-                            href={paths.project.datasets.show({ project_id, dataset_id })}
-                            isQuiet
-                            variant='overBackground'
-                        >
-                            <Flex marginEnd='size-200' direction='row' gap='size-200' alignItems={'center'}>
-                                <Icon>
-                                    <ChevronLeft />
-                                </Icon>
-                                <Flex direction={'column'}>
-                                    <Text UNSAFE_className={classes.headerText}>Adding Episode</Text>
-                                    <Text UNSAFE_className={classes.subHeaderText}>
-                                        {environment.name} | {dataset.default_task}
-                                    </Text>
-                                </Flex>
-                            </Flex>
-                        </Link>
-                        <TotalRecordedEpisodes />
+                        <FinishRecordingLink
+                            subtitle={`${environment.name} | ${dataset.default_task}`}
+                            onNotSaved={setNotSaved}
+                        />
+                        <Suspense fallback={null}>
+                            <TotalRecordedEpisodes />
+                        </Suspense>
                     </Flex>
                 </View>
 
                 <View gridArea={'content'} maxHeight={'100vh'} minHeight={0} height='100%'>
                     <View padding='size-200' height='100%'>
-                        <RecordingViewer />
+                        {/* Inside the provider: anything that suspends while loading must not take the
+                            page-level boundary, which would unmount the provider and end the session. */}
+                        <Suspense fallback={<Loading mode='inline' />}>
+                            <RecordingSession dataset={dataset} />
+                        </Suspense>
                     </View>
                 </View>
                 <AppFooter />
